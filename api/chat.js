@@ -23,7 +23,6 @@ const PROVIDERS = {
   'cf-llama4scout': { kind: 'cloudflare', model: '@cf/meta/llama-4-scout-17b-16e-instruct' },
   'cf-mistral':     { kind: 'cloudflare', model: '@cf/mistralai/mistral-small-3.1-24b-instruct' },
   'cf-qwen':        { kind: 'cloudflare', model: '@cf/qwen/qwen3.8-27b' },                       // replaces retired qwen3-30b
-  'cf-deepseek':    { kind: 'cloudflare', model: '@cf/deepseek-ai/deepseek-v4.1-flash-1017' },   // replaces retired R1 distill
   'cf-gptoss120b':  { kind: 'cloudflare', model: '@cf/openai/gpt-oss-120b' },
 };
 const DEFAULT_PROVIDER_KEY = 'auto';
