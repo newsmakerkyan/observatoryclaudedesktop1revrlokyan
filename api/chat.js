@@ -1,65 +1,45 @@
 // /api/chat.js — Vercel serverless function
-// Two providers only: Groq (fastest) and Cloudflare Workers AI.
-// OpenRouter was removed entirely — its free tier (50 requests/day) wasn't
-// reliable enough to be worth the added complexity of a third provider.
-//
-// Also handles:
-//   - IMAGE GENERATION: via Cloudflare Workers AI's Flux model, triggered
-//     when the user's message looks like an image request.
-//   - LINK READING: if the user's message contains a URL, this fetches that
-//     page's text content server-side and feeds it to the model as context,
-//     so it can actually discuss what's on the page instead of guessing.
+// Providers: Groq + Cloudflare Workers AI.
+// Also handles image generation (Cloudflare FLUX) and link reading.
 //
 // Env vars needed: GROQ_API_KEY, CF_ACCOUNT_ID, CF_API_TOKEN
+//
+// Updated 2026-11-30: Cloudflare retired 24 models on 2026-11-20 (calls now
+// return 410 / error 5028). Removed: qwen3-30b-a3b-fp8, deepseek-r1-distill-qwen-32b,
+// stable-diffusion-xl-base-1.0, dreamshaper-8-lcm. Replaced with the models
+// Cloudflare recommends.
 
 const PROVIDERS = {
-  'auto': null, // special-cased — tries Groq, falls back to Cloudflare
+  'auto': null, // special-cased: tries the AUTO_CHAIN in order
 
-  // Verified against Groq's own deprecation log (2026-09-27):
-  //   - llama-3.1-8b-instant, llama-3.3-70b-versatile, qwen/qwen3-32b,
-  //     llama-4-scout-17b-16e-instruct, llama-4-maverick-17b-128e-instruct
-  //     are ALL DEAD on Groq now (Maverick was killed Feb 20, 2026).
-  //   - qwen/qwen3.6-27b was ALSO shut down on 2026-09-14 (replaced by qwen3.8-27b).
-  //   - openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b are the
-  //     confirmed-alive models Groq itself recommends as replacements.
+  // Groq (gpt-oss-120b, gpt-oss-20b, qwen3.8-27b are the live ones)
   'groq-gptoss120b': { kind: 'groq', model: 'openai/gpt-oss-120b' },
   'groq-gptoss20b':  { kind: 'groq', model: 'openai/gpt-oss-20b' },
   'groq-qwen38':     { kind: 'groq', model: 'qwen/qwen3.8-27b' },
 
-  // All verified against Cloudflare's live model catalog (65 active models,
-  // checked 2026-09-27). Their catalog rotates weekly with no notice, so if
-  // any of these ever 404, re-check https://developers.cloudflare.com/workers-ai/models/
-  'cf-gemma':       { kind: 'cloudflare', model: '@cf/google/gemma-4-26b-a4b-it' },       // was 27b — wrong, fixed to 26b
-  'cf-llama':       { kind: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' }, // confirmed current
-  'cf-llama4scout': { kind: 'cloudflare', model: '@cf/meta/llama-4-scout-17b-16e-instruct' },  // new — flagship, alive on CF even though Groq killed its copy
-  'cf-mistral':     { kind: 'cloudflare', model: '@cf/mistralai/mistral-small-3.1-24b-instruct' }, // old v0.1 slug was dead — this is CF's current Mistral flagship
-  'cf-qwen':        { kind: 'cloudflare', model: '@cf/qwen/qwen3-30b-a3b-fp8' },          // old qwen1.5-7b-chat no longer exists — this is CF's current Qwen flagship
-  'cf-deepseek':    { kind: 'cloudflare', model: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b' }, // confirmed current
-  'cf-gptoss120b':  { kind: 'cloudflare', model: '@cf/openai/gpt-oss-120b' },             // new — same model Groq serves, useful as a CF-side fallback
+  // Cloudflare Workers AI
+  'cf-gemma':       { kind: 'cloudflare', model: '@cf/google/gemma-4-26b-a4b-it' },
+  'cf-llama':       { kind: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
+  'cf-llama4scout': { kind: 'cloudflare', model: '@cf/meta/llama-4-scout-17b-16e-instruct' },
+  'cf-mistral':     { kind: 'cloudflare', model: '@cf/mistralai/mistral-small-3.1-24b-instruct' },
+  'cf-qwen':        { kind: 'cloudflare', model: '@cf/qwen/qwen3.8-27b' },                       // replaces retired qwen3-30b
+  'cf-deepseek':    { kind: 'cloudflare', model: '@cf/deepseek-ai/deepseek-v4.1-flash-1017' },   // replaces retired R1 distill
+  'cf-gptoss120b':  { kind: 'cloudflare', model: '@cf/openai/gpt-oss-120b' },
 };
 const DEFAULT_PROVIDER_KEY = 'auto';
 const AUTO_CHAIN = ['groq-gptoss120b', 'cf-gptoss120b', 'cf-gemma'];
 
-// flux-2-dev requires a multipart/form-data request (different API contract
-// than the standard JSON body used everywhere else here), which caused
-// EVERY image request to fail with "required properties at '/' are
-// 'multipart'". Reverted to flux-1-schnell, which uses the same simple JSON
-// format as everything else and is confirmed working. Quality is lower than
-// flux-2-dev, but a working lower-quality image beats a broken high-quality one.
-// Verified live against Cloudflare's catalog (2026-09-28). Two response
-// shapes exist across their image models — this matters, not just cosmetic:
-//   - "json": returns { result: { image: <base64 JPEG> } }  (Flux family)
-//   - "binary": returns the raw image bytes directly with an image/* content
-//     type (classic SDXL-style models) — must be read as an ArrayBuffer and
-//     base64-encoded manually, r.json() would fail on these.
-// flux-2-dev is deliberately excluded — it requires a multipart/form-data
-// request (a different contract entirely), which broke every request last
-// time it was tried. Re-add it only if that's implemented properly.
+// ===== Image models =====
+//  flux2-9b     : Cloudflare's official replacement for SDXL/DreamShaper.
+//                 Requires multipart/form-data.
+//  flux-schnell : simple JSON request, fast. Used as the fallback.
+// Old saved picker values ('sdxl', 'dreamshaper') are not in this list, so they
+// automatically fall back to the default instead of crashing.
 const IMAGE_MODELS = {
-  'sdxl':          { model: '@cf/stabilityai/stable-diffusion-xl-base-1.0', responseType: 'binary', steps: 20 },
-  'dreamshaper':   { model: '@cf/lykon/dreamshaper-8-lcm', responseType: 'binary', steps: 8 },
+  'flux2-9b':     { model: '@cf/black-forest-labs/flux-2-klein-9b', multipart: true },
+  'flux-schnell': { model: '@cf/black-forest-labs/flux-1-schnell', multipart: false, steps: 4 },
 };
-const DEFAULT_IMAGE_MODEL_KEY = 'flux-schnell';
+const DEFAULT_IMAGE_MODEL_KEY = 'flux2-9b';
 
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX = 20;
@@ -73,8 +53,6 @@ function isRateLimited(ip) {
 }
 
 // ===== Link reading =====
-// If the message contains a URL, fetch it and strip it down to plain text
-// so the model can actually discuss the page's real content.
 const URL_REGEX = /https?:\/\/[^\s]+/i;
 async function fetchLinkContent(url) {
   try {
@@ -84,15 +62,13 @@ async function fetchLinkContent(url) {
     });
     if (!r.ok) return null;
     const html = await r.text();
-    // Crude but dependency-free HTML-to-text: strip scripts/styles/tags,
-    // collapse whitespace. Not perfect, but enough for a model to work with.
     const text = html
       .replace(/<script[\s\S]*?<\/script>/gi, '')
       .replace(/<style[\s\S]*?<\/style>/gi, '')
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    return text.slice(0, 4000); // keep it bounded
+    return text.slice(0, 4000);
   } catch {
     return null;
   }
@@ -159,51 +135,61 @@ async function callCloudflare(env, model, messages) {
     const err = new Error('Cloudflare Workers AI error'); err.detail = t.slice(0, 300); throw err;
   }
   const d = await r.json();
-  const reply = d.result?.response?.trim();
+  // Older models return result.response; newer ones use OpenAI-style choices.
+  const reply = (d.result?.response ?? d.result?.choices?.[0]?.message?.content)?.trim();
   if (!reply) throw new Error('Cloudflare Workers AI returned an empty reply.');
   return { reply, model };
 }
 
-// ===== Image generation (Cloudflare Workers AI — Flux) =====
+// ===== Image generation (Cloudflare Workers AI — FLUX) =====
+async function runImageModel(env, cfg, prompt) {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${env.CF_ACCOUNT_ID}/ai/run/${cfg.model}`;
+  const headers = { Authorization: `Bearer ${env.CF_API_TOKEN}` };
+  let body;
+  if (cfg.multipart) {
+    body = new FormData();
+    body.append('prompt', prompt);
+    body.append('width', '1024');
+    body.append('height', '1024');
+  } else {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify({ prompt, steps: cfg.steps });
+  }
+  const r = await fetch(url, { method: 'POST', headers, body });
+  if (!r.ok) {
+    const err = new Error('Image generation error');
+    err.detail = (await r.text()).slice(0, 300);
+    throw err;
+  }
+  // Handle both response shapes: JSON { result: { image } } or raw image bytes.
+  if ((r.headers.get('content-type') || '').includes('application/json')) {
+    const d = await r.json();
+    return d.result?.image;
+  }
+  return Buffer.from(await r.arrayBuffer()).toString('base64');
+}
+
 async function generateImage(env, prompt, imageModelKey) {
   if (!env.CF_ACCOUNT_ID || !env.CF_API_TOKEN) {
     throw new Error('CF_ACCOUNT_ID and/or CF_API_TOKEN is not set — needed for image generation.');
   }
-  const cfg = IMAGE_MODELS[imageModelKey] || IMAGE_MODELS[DEFAULT_IMAGE_MODEL_KEY];
-  const url = `https://api.cloudflare.com/client/v4/accounts/${env.CF_ACCOUNT_ID}/ai/run/${cfg.model}`;
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.CF_API_TOKEN}` },
-    body: JSON.stringify({ prompt, num_steps: cfg.steps, steps: cfg.steps }),
-  });
-  if (!r.ok) {
-    const t = await r.text();
-    const err = new Error('Image generation error'); err.detail = t.slice(0, 300); throw err;
+  const first = imageModelKey in IMAGE_MODELS ? imageModelKey : DEFAULT_IMAGE_MODEL_KEY;
+  const order = [first, ...Object.keys(IMAGE_MODELS)].filter((k, i, a) => a.indexOf(k) === i);
+  let lastErr;
+  for (const k of order) { // if the picked model fails, try the other one
+    try {
+      const b64 = await runImageModel(env, IMAGE_MODELS[k], prompt);
+      if (b64) return { imageBase64: b64, model: IMAGE_MODELS[k].model };
+    } catch (e) { lastErr = e; }
   }
-
-  let b64;
-  if (cfg.responseType === 'json') {
-    const d = await r.json();
-    b64 = d.result?.image; // Flux: already base64
-  } else {
-    // SDXL-style models return raw image bytes directly, not JSON.
-    const buf = await r.arrayBuffer();
-    b64 = Buffer.from(buf).toString('base64');
-  }
-  if (!b64) throw new Error('Image generation returned no image.');
-  return { imageBase64: b64, model: cfg.model };
+  throw lastErr || new Error('Image generation returned no image.');
 }
 
 // Detects "draw/generate/create an image of X" style requests.
-// Stem-based detection instead of a strict prefix regex — tolerates typos
-// like "generat" (missing the 'e') and catches the request anywhere in the
-// message, not just at the very start.
 const IMAGE_VERB_STEMS = /\b(draw|drew|generat|creat|mak|paint|illustrat|sketch)\w*/i;
 const IMAGE_NOUN_STEMS = /\b(imag|pictur|photo|drawing|art|illustration|painting|sketch)\w*/i;
 function extractImagePrompt(message) {
   if (!IMAGE_VERB_STEMS.test(message) || !IMAGE_NOUN_STEMS.test(message)) return null;
-  // Strip the leading trigger phrase if present, otherwise just use the
-  // whole message as the prompt — either way the subject comes through.
   const stripped = message.replace(/^(draw|generat\w*|creat\w*|mak\w*|paint\w*|illustrat\w*|sketch\w*)\s+(me\s+)?(an?\s+)?(imag\w*|pictur\w*|photo\w*|drawing|art|illustration|painting|sketch\w*)\s*(of|showing|depicting)?\s*/i, '');
   return stripped.trim() || message.trim();
 }
@@ -281,11 +267,11 @@ module.exports = async (req, res) => {
     }
   }
 
-  // Link-reading: if the message has a URL, fetch its text content first.
+  // Link reading: if the message has a URL, fetch its text first.
   const urlMatch = cleanMessage.match(URL_REGEX);
   const linkContent = urlMatch ? await fetchLinkContent(urlMatch[0]) : null;
 
-  const providerKey = (provider in PROVIDERS) ? provider : DEFAULT_PROVIDER_KEY;
+  const providerKey = (typeof provider === 'string' && provider in PROVIDERS) ? provider : DEFAULT_PROVIDER_KEY;
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT(context, linkContent) },
     { role: 'user', content: cleanMessage },
@@ -297,9 +283,7 @@ module.exports = async (req, res) => {
       : await callProvider(process.env, providerKey, messages);
     return res.status(200).json(result);
   } catch (e) {
-    // Models get retired without notice. If the person picked a specific
-    // model and it failed, quietly try the Auto chain instead of showing an
-    // error — and say so honestly, so nobody thinks the picked model answered.
+    // If the picked model failed (e.g. retired), quietly try the Auto chain and say so.
     if (providerKey !== 'auto') {
       try {
         const fallback = await handleAuto(process.env, messages);
